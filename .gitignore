@@ -1,0 +1,25 @@
+# Local user configuration & credentials (NEVER commit)
+pipeline_config.json
+*.conf
+*.ini
+.env
+
+# Logs, local backups & generated CSVs
+*.log
+*.csv
+flac_tags_backup.json
+*_backup*.json
+exports/
+shazam_downloads/
+tmp/
+
+# Build & Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.exe
+*.lnk
