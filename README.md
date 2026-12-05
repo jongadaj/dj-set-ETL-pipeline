@@ -5,7 +5,7 @@ Desktop utility for extracting DJ mix tracklists, checking them against a local 
 ## Features
 
 - **MixesDB scraper**: Parses JSON-LD schemas and HTML tracklists, extracts embedded Spotify track links when present, filters unknown `ID` placeholders, transliterates Unicode, and deduplicates across mixes.
-- **Optional Shazam recognition**: Scans SoundCloud sets, YouTube mixes, local audio files (`.mp3`, `.flac`, `.wav`, `.m4a`, `.opus`, `.ogg`), or MixesDB pages with no listed tracks that embed an audio stream. Uses FFmpeg segment slicing and a +20s offset retry on missed transitions, then populates the table and checks your library without starting any downloads.
+- **Optional Shazam recognition**: Scans SoundCloud sets, YouTube mixes, local audio files (`.mp3`, `.flac`, `.wav`, `.m4a`, `.opus`, `.ogg`), or MixesDB pages with no listed tracks that embed an audio stream. Supports optional **Time ranges** (`12:30-18:00, 1:15:00-1:22:00`) to download and scan only selected windows of long mixes, using FFmpeg slicing and a +20s offset retry on missed transitions, then populates the table and checks your library without starting downloads.
 - **Raw text and CSV support**: Parse pasted tracklists, load existing CSVs, export `Artist, Title, Search_Query, Spotify_URL` files, or copy selected rows to the clipboard.
 - **Modular configuration**: External folders and binaries are configured in the **Configuration** tab or linked when prompted. Settings save locally to `pipeline_config.json`, which is ignored by Git.
 - **FLAC tag sanitizer**: Includes `fast_fix_flac_tags.py` to remove duplicate `KEY` Vorbis tags and Serato/Traktor analysis fields that trigger Mixed In Key 11 Base64 length errors, while preserving `INITIALKEY`.

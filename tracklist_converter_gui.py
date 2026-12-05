@@ -46,13 +46,14 @@ except ImportError:
 
 try:
     from yt_dlp import YoutubeDL as _YoutubeDL
-    from yt_dlp.utils import DownloadError as _YtdlpDownloadError
+    from yt_dlp.utils import DownloadError as _YtdlpDownloadError, download_range_func as _download_range_func
     from shazamio import Shazam as _Shazam, RateLimited as _ShazamRateLimited
     SHAZAM_AVAILABLE = True
 except ImportError:
     SHAZAM_AVAILABLE = False
     _YoutubeDL = None
     _YtdlpDownloadError = Exception
+    _download_range_func = None
     _Shazam = None
     _ShazamRateLimited = Exception
 
@@ -675,6 +676,134 @@ def _extract_spotify_from_shazam_track(track_dict):
     return ""
 
 
+def _format_ts(seconds):
+    """Format seconds as MM:SS or H:MM:SS."""
+    total = max(0, int(round(seconds)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def _parse_single_timestamp(token):
+    """
+    Parse timestamp strings like '42:15', '1:15:00', '1h15m', '45m30s', or seconds '90'.
+    Returns float seconds.
+    """
+    raw = (token or "").strip().lower()
+    if not raw:
+        raise ValueError("Empty timestamp.")
+    if raw in ("start", "beginning"):
+        return 0.0
+
+    # Colon-separated HH:MM:SS or MM:SS
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(f"Invalid timestamp '{token}'. Use MM:SS or HH:MM:SS.")
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            raise ValueError(f"Invalid timestamp '{token}'. Use numbers like 12:30 or 1:15:00.")
+        if any(n < 0 for n in nums):
+            raise ValueError(f"Negative timestamp is not allowed: '{token}'.")
+        if len(nums) == 2:
+            if nums[1] >= 60:
+                raise ValueError(f"Seconds must be under 60 in '{token}'.")
+            return nums[0] * 60.0 + nums[1]
+        if nums[1] >= 60 or nums[2] >= 60:
+            raise ValueError(f"Minutes and seconds must be under 60 in '{token}'.")
+        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+
+    # Human duration format like 1h15m30s, 45m, 90s
+    m = re.fullmatch(r'(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+(?:\.\d+)?)m)?\s*(?:(\d+(?:\.\d+)?)s)?', raw)
+    if m and any(m.groups()):
+        hrs = float(m.group(1) or 0)
+        mins = float(m.group(2) or 0)
+        secs = float(m.group(3) or 0)
+        return hrs * 3600.0 + mins * 60.0 + secs
+
+    # Plain number of seconds
+    try:
+        val = float(raw)
+        if val < 0:
+            raise ValueError(f"Negative timestamp is not allowed: '{token}'.")
+        return val
+    except ValueError:
+        raise ValueError(f"Could not parse timestamp '{token}'. Use MM:SS, HH:MM:SS, or ranges like 12:30-18:00.")
+
+
+def parse_time_ranges(spec_str):
+    """
+    Parse comma/semicolon-separated time periods into sorted, merged (start, end) tuples.
+    Examples:
+      '12:30-18:00, 1:15:00-1:22:00' -> [(750.0, 1080.0), (4500.0, 4920.0)]
+      '42:15'                        -> [(2520.0, 2580.0)]  (-15s to +45s window)
+      '1:10:00-end'                  -> [(4200.0, None)]
+    Returns [] when spec_str is blank.
+    """
+    text = (spec_str or "").strip()
+    if not text:
+        return []
+
+    raw_intervals = []
+    for chunk in re.split(r'[,;]+', text):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+
+        # Normalize 'to' and en/em dashes into '-'
+        norm = re.sub(r'\s+(?:to)\s+', '-', chunk, flags=re.I)
+        norm = norm.replace("–", "-").replace("—", "-")
+
+        if "-" in norm:
+            left, right = norm.split("-", 1)
+            start_s = _parse_single_timestamp(left) if left.strip() else 0.0
+            right_clean = right.strip().lower()
+            if right_clean in ("", "end", "max"):
+                end_s = None
+            else:
+                end_s = _parse_single_timestamp(right)
+                if end_s <= start_s:
+                    raise ValueError(f"End time must be after start time in '{chunk}'.")
+            raw_intervals.append((start_s, end_s))
+        else:
+            point_s = _parse_single_timestamp(norm)
+            raw_intervals.append((max(0.0, point_s - 15.0), point_s + 45.0))
+
+    if not raw_intervals:
+        return []
+
+    # Sort and merge overlapping / adjacent intervals
+    raw_intervals.sort(key=lambda iv: iv[0])
+    merged = [raw_intervals[0]]
+    for s, e in raw_intervals[1:]:
+        prev_s, prev_e = merged[-1]
+        if prev_e is None:
+            continue
+        if s <= prev_e:
+            merged[-1] = (prev_s, None if e is None else max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _clamp_time_ranges(time_ranges, duration):
+    """Clamp parsed (start, end) ranges to [0, duration]."""
+    if not time_ranges:
+        return []
+    if not duration or duration <= 0:
+        return [(s, e) for s, e in time_ranges if e is None or e > s]
+    clamped = []
+    for s, e in time_ranges:
+        cs = max(0.0, min(float(s), float(duration)))
+        ce = float(duration) if e is None else max(0.0, min(float(e), float(duration)))
+        if ce - cs >= 4.0:
+            clamped.append((cs, ce))
+    return clamped
+
+
 def _shazam_scan_audio_file(
     audio_path,
     source_label,
@@ -685,13 +814,15 @@ def _shazam_scan_audio_file(
     retry_offset=True,
     unidecode_enabled=True,
     exclude_ids=True,
+    time_ranges=None,
+    display_offset=0.0,
     abort_event=None,
     on_track=None,
     on_progress=None,
     on_log=None,
 ):
     """
-    Scans an audio file using in-memory FFmpeg slices + shazamio.
+    Scans an audio file (full or selected time_ranges) using in-memory FFmpeg slices + shazamio.
     Calls on_track(parsed_dict) as each new track is identified.
     """
     duration = _get_audio_duration_seconds(audio_path, ffmpeg_bin, ffprobe_bin)
@@ -700,16 +831,35 @@ def _shazam_scan_audio_file(
 
     step = max(15, int(step_sec))
     clip_len = 12
-    start_at = 15 if duration > 30 else 0
-    timestamps = list(range(start_at, max(start_at + 1, int(duration - 8)), step))
-    if not timestamps:
-        timestamps = [0]
 
-    total_steps = len(timestamps)
-    dur_str = f"{int(duration) // 60:02d}:{int(duration) % 60:02d}"
+    # Build list of (sample_ts_in_file, window_end_in_file)
+    sample_points = []
+    clamped_ranges = _clamp_time_ranges(time_ranges, duration) if time_ranges else []
+    if clamped_ranges:
+        for w_start, w_end in clamped_ranges:
+            cur = float(w_start)
+            limit = max(cur, w_end - 8.0)
+            while cur <= limit:
+                sample_points.append((cur, w_end))
+                cur += step
+            if not sample_points or sample_points[-1][0] < w_start:
+                sample_points.append((w_start, w_end))
+    else:
+        start_at = 15 if duration > 30 else 0
+        t_cur = float(start_at)
+        limit = max(float(start_at), duration - 8.0)
+        while t_cur <= limit:
+            sample_points.append((t_cur, duration))
+            t_cur += step
+        if not sample_points:
+            sample_points.append((0.0, duration))
+
+    total_steps = len(sample_points)
+    dur_str = _format_ts(duration)
     if on_log:
+        range_note = f" across {len(clamped_ranges)} segment(s)" if clamped_ranges else ""
         on_log(
-            f"  -> Audio duration: {dur_str} | Sampling {total_steps} segment(s) every {step}s...\n",
+            f"  -> Audio duration: {dur_str} | Sampling {total_steps} point(s) every {step}s{range_note}...\n",
             "info"
         )
 
@@ -719,17 +869,17 @@ def _shazam_scan_audio_file(
     async def _run_scan():
         shazam = _Shazam()
         try:
-            for idx, ts in enumerate(timestamps, 1):
+            for idx, (ts, win_end) in enumerate(sample_points, 1):
                 if abort_event and abort_event.is_set():
                     break
 
-                mm, ss = divmod(int(ts), 60)
+                disp_ts = _format_ts(display_offset + ts)
                 if on_progress:
-                    on_progress(idx, total_steps, f"Shazam [{idx}/{total_steps}] @ {mm:02d}:{ss:02d} ({source_label[:28]})")
+                    on_progress(idx, total_steps, f"Shazam [{idx}/{total_steps}] @ {disp_ts} ({source_label[:28]})")
 
                 candidate_offsets = [ts]
-                if retry_offset and step >= 35 and (ts + 20) < (duration - 8):
-                    candidate_offsets.append(ts + 20)
+                if retry_offset and step >= 35 and (ts + 20.0) <= (win_end - 8.0):
+                    candidate_offsets.append(ts + 20.0)
 
                 matched_data = None
                 for attempt_idx, cur_ts in enumerate(candidate_offsets):
@@ -752,7 +902,7 @@ def _shazam_scan_audio_file(
                             await asyncio.sleep(6)
                         except Exception as exc:
                             if on_log and rate_try == 1:
-                                on_log(f"    [Shazam] Segment {mm:02d}:{ss:02d} error: {exc}\n", "warning")
+                                on_log(f"    [Shazam] Segment {disp_ts} error: {exc}\n", "warning")
                             break
 
                     if matched_data:
@@ -779,7 +929,7 @@ def _shazam_scan_audio_file(
                             seen_local.add(key)
                             found_tracks.append(parsed)
                             if on_log:
-                                on_log(f"    [{mm:02d}:{ss:02d}] ✅ {parsed['Artist']} - {parsed['Title']}\n", "success")
+                                on_log(f"    [{disp_ts}] Matched: {parsed['Artist']} - {parsed['Title']}\n", "success")
                             if on_track:
                                 on_track(parsed)
 
@@ -806,6 +956,19 @@ def _shazam_scan_audio_file(
     return found_tracks
 
 
+def _resolve_downloaded_path(ydl, entry, dl_dir):
+    """Locate downloaded file on disk from yt-dlp entry metadata."""
+    filepath = ydl.prepare_filename(entry)
+    if os.path.isfile(filepath):
+        return filepath
+    eid = entry.get("id", "")
+    for fname in sorted(os.listdir(dl_dir)):
+        cand = os.path.join(dl_dir, fname)
+        if os.path.isfile(cand) and (not eid or eid in fname):
+            return cand
+    return ""
+
+
 def shazam_recognize_mix(
     target,
     step_sec=45,
@@ -816,6 +979,7 @@ def shazam_recognize_mix(
     exclude_ids=True,
     custom_ffmpeg=None,
     shazam_downloads_dir=None,
+    time_ranges=None,
     abort_event=None,
     on_track=None,
     on_progress=None,
@@ -823,7 +987,9 @@ def shazam_recognize_mix(
 ):
     """
     Recognize tracks in a SoundCloud URL, YouTube URL, or local audio file
-    using yt-dlp + FFmpeg + shazamio. Returns list of parsed track dicts.
+    using yt-dlp + FFmpeg + shazamio.
+    Optional time_ranges (list of (start_sec, end_sec) or range string) restricts
+    downloading and scanning to only those windows.
     """
     if not SHAZAM_AVAILABLE:
         raise RuntimeError("yt-dlp and shazamio are required for Shazam mix recognition.")
@@ -834,6 +1000,7 @@ def shazam_recognize_mix(
             "FFmpeg was not found. Please link ffmpeg.exe in the Configuration tab or add it to PATH."
         )
 
+    parsed_ranges = parse_time_ranges(time_ranges) if isinstance(time_ranges, str) else list(time_ranges or [])
     clean_target = target.strip().strip('"').strip("'")
 
     # Local audio file: scan directly without downloading
@@ -851,13 +1018,15 @@ def shazam_recognize_mix(
             retry_offset=retry_offset,
             unidecode_enabled=unidecode_enabled,
             exclude_ids=exclude_ids,
+            time_ranges=parsed_ranges,
+            display_offset=0.0,
             abort_event=abort_event,
             on_track=on_track,
             on_progress=on_progress,
             on_log=on_log,
         )
 
-    # Remote SoundCloud / YouTube URL: download stream once with yt-dlp
+    # Remote SoundCloud / YouTube URL
     if keep_audio:
         if shazam_downloads_dir and shazam_downloads_dir.strip():
             dl_dir = shazam_downloads_dir.strip()
@@ -872,11 +1041,7 @@ def shazam_recognize_mix(
 
     all_tracks = []
     try:
-        if on_progress:
-            on_progress(0, 0, "Fetching SoundCloud / YouTube mix stream via yt-dlp...")
-        if on_log:
-            on_log(f"  -> Downloading mix audio stream via yt-dlp: {clean_target}\n", "info")
-
+        prefix = "SC" if is_soundcloud_url(clean_target) else ("YT" if is_youtube_url(clean_target) else "Mix")
         last_pct = [-1]
 
         def _ydl_hook(d):
@@ -892,9 +1057,8 @@ def shazam_recognize_mix(
                         if on_progress:
                             on_progress(pct, 100, f"Downloading audio stream ({pct}%)...")
 
-        ydl_opts = {
+        base_ydl_opts = {
             "format": "bestaudio/best",
-            "outtmpl": os.path.join(dl_dir, "%(title).120B [%(id)s].%(ext)s"),
             "restrictfilenames": False,
             "windowsfilenames": True,
             "quiet": True,
@@ -904,52 +1068,137 @@ def shazam_recognize_mix(
             "progress_hooks": [_ydl_hook],
         }
 
-        downloaded_items = []
-        with _YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(clean_target, download=True)
-            entries = info.get("entries") if isinstance(info, dict) and info.get("_type") == "playlist" else [info]
-            for entry in entries or []:
-                if not isinstance(entry, dict):
-                    continue
-                filepath = ydl.prepare_filename(entry)
-                if not os.path.isfile(filepath):
-                    # Fallback: match by id inside dl_dir
-                    eid = entry.get("id", "")
-                    for fname in os.listdir(dl_dir):
-                        cand = os.path.join(dl_dir, fname)
-                        if os.path.isfile(cand) and (not eid or eid in fname):
-                            filepath = cand
-                            break
-                if os.path.isfile(filepath):
-                    title = entry.get("title") or os.path.splitext(os.path.basename(filepath))[0]
-                    downloaded_items.append((filepath, title))
+        # Sectioned partial download when time_ranges are specified on a single mix
+        used_partial_ranges = False
+        if parsed_ranges and _download_range_func is not None:
+            if on_progress:
+                on_progress(0, 0, "Fetching mix metadata before segmented download...")
+            probe_opts = dict(base_ydl_opts)
+            probe_opts.pop("progress_hooks", None)
+            with _YoutubeDL(probe_opts) as ydl:
+                probe_info = ydl.extract_info(clean_target, download=False)
 
-        if not downloaded_items:
-            raise RuntimeError("No audio file was downloaded from URL.")
+            is_single_mix = isinstance(probe_info, dict) and probe_info.get("_type") != "playlist"
+            if is_single_mix:
+                mix_title = probe_info.get("title") or "Mix"
+                mix_dur = probe_info.get("duration") or 0
+                clamped = _clamp_time_ranges(parsed_ranges, mix_dur) if mix_dur else parsed_ranges
+                if mix_dur and not clamped:
+                    raise RuntimeError(
+                        f"Requested time range(s) are outside the mix duration ({_format_ts(mix_dur)})."
+                    )
 
-        if on_log and keep_audio:
-            on_log(f"  -> Saved downloaded audio in: {dl_dir}\n", "info")
+                if on_log and mix_dur:
+                    on_log(f"  -> Mix duration: {_format_ts(mix_dur)} | Fetching {len(clamped)} requested segment(s)...\n", "info")
 
-        for item_path, item_title in downloaded_items:
-            if abort_event and abort_event.is_set():
-                break
-            prefix = "SC" if is_soundcloud_url(clean_target) else ("YT" if is_youtube_url(clean_target) else "Mix")
-            tracks = _shazam_scan_audio_file(
-                item_path,
-                source_label=f"{prefix}: {item_title}",
-                ffmpeg_bin=ffmpeg_bin,
-                ffprobe_bin=ffprobe_bin,
-                step_sec=step_sec,
-                delay_sec=delay_sec,
-                retry_offset=retry_offset,
-                unidecode_enabled=unidecode_enabled,
-                exclude_ids=exclude_ids,
-                abort_event=abort_event,
-                on_track=on_track,
-                on_progress=on_progress,
-                on_log=on_log,
-            )
-            all_tracks.extend(tracks)
+                partial_ok = True
+                for r_idx, (seg_start, seg_end) in enumerate(clamped, 1):
+                    if abort_event and abort_event.is_set():
+                        break
+
+                    end_val = seg_end if seg_end is not None else (mix_dur if mix_dur else 36000.0)
+                    seg_tag = f"{_format_ts(seg_start).replace(':', 'm')}s-{_format_ts(end_val).replace(':', 'm')}s"
+                    if on_progress:
+                        on_progress(r_idx - 1, len(clamped), f"Downloading segment {r_idx}/{len(clamped)} [{_format_ts(seg_start)}-{_format_ts(end_val)}]...")
+                    if on_log:
+                        on_log(f"  -> Downloading segment {r_idx}/{len(clamped)} [{_format_ts(seg_start)} - {_format_ts(end_val)}]...\n", "info")
+
+                    seg_opts = dict(base_ydl_opts)
+                    seg_opts["outtmpl"] = os.path.join(dl_dir, f"%(title).90B [{seg_tag}] [r{r_idx}_%(id)s].%(ext)s")
+                    seg_opts["download_ranges"] = _download_range_func(None, [(seg_start, end_val)])
+                    last_pct[0] = -1
+
+                    try:
+                        with _YoutubeDL(seg_opts) as ydl:
+                            info = ydl.extract_info(clean_target, download=True)
+                            filepath = _resolve_downloaded_path(ydl, info, dl_dir) if isinstance(info, dict) else ""
+                    except Exception as seg_err:
+                        if abort_event and abort_event.is_set():
+                            raise
+                        if on_log:
+                            on_log(f"  -> Partial segment download failed ({seg_err}); falling back to full download.\n", "warning")
+                        partial_ok = False
+                        break
+
+                    if not filepath or not os.path.isfile(filepath):
+                        if on_log:
+                            on_log("  -> Partial segment produced no file; falling back to full download.\n", "warning")
+                        partial_ok = False
+                        break
+
+                    tracks = _shazam_scan_audio_file(
+                        filepath,
+                        source_label=f"{prefix}: {mix_title}",
+                        ffmpeg_bin=ffmpeg_bin,
+                        ffprobe_bin=ffprobe_bin,
+                        step_sec=step_sec,
+                        delay_sec=delay_sec,
+                        retry_offset=retry_offset,
+                        unidecode_enabled=unidecode_enabled,
+                        exclude_ids=exclude_ids,
+                        time_ranges=None,
+                        display_offset=seg_start,
+                        abort_event=abort_event,
+                        on_track=on_track,
+                        on_progress=on_progress,
+                        on_log=on_log,
+                    )
+                    all_tracks.extend(tracks)
+
+                if partial_ok:
+                    used_partial_ranges = True
+                    if on_log and keep_audio:
+                        on_log(f"  -> Saved segment audio in: {dl_dir}\n", "info")
+
+        if not used_partial_ranges and not (abort_event and abort_event.is_set()):
+            if on_progress:
+                on_progress(0, 0, "Fetching SoundCloud / YouTube mix stream via yt-dlp...")
+            if on_log:
+                on_log(f"  -> Downloading mix audio stream via yt-dlp: {clean_target}\n", "info")
+
+            full_opts = dict(base_ydl_opts)
+            full_opts["outtmpl"] = os.path.join(dl_dir, "%(title).120B [%(id)s].%(ext)s")
+            last_pct[0] = -1
+
+            downloaded_items = []
+            with _YoutubeDL(full_opts) as ydl:
+                info = ydl.extract_info(clean_target, download=True)
+                entries = info.get("entries") if isinstance(info, dict) and info.get("_type") == "playlist" else [info]
+                for entry in entries or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    filepath = _resolve_downloaded_path(ydl, entry, dl_dir)
+                    if filepath:
+                        title = entry.get("title") or os.path.splitext(os.path.basename(filepath))[0]
+                        downloaded_items.append((filepath, title))
+
+            if not downloaded_items:
+                raise RuntimeError("No audio file was downloaded from URL.")
+
+            if on_log and keep_audio:
+                on_log(f"  -> Saved downloaded audio in: {dl_dir}\n", "info")
+
+            for item_path, item_title in downloaded_items:
+                if abort_event and abort_event.is_set():
+                    break
+                tracks = _shazam_scan_audio_file(
+                    item_path,
+                    source_label=f"{prefix}: {item_title}",
+                    ffmpeg_bin=ffmpeg_bin,
+                    ffprobe_bin=ffprobe_bin,
+                    step_sec=step_sec,
+                    delay_sec=delay_sec,
+                    retry_offset=retry_offset,
+                    unidecode_enabled=unidecode_enabled,
+                    exclude_ids=exclude_ids,
+                    time_ranges=parsed_ranges,
+                    display_offset=0.0,
+                    abort_event=abort_event,
+                    on_track=on_track,
+                    on_progress=on_progress,
+                    on_log=on_log,
+                )
+                all_tracks.extend(tracks)
 
     finally:
         if temp_ctx is not None:
@@ -1746,6 +1995,43 @@ class TracklistConverterGUI:
             font=("Segoe UI", 8)
         )
         chk_shazam_keep.pack(side="left")
+
+        # Time Period Segmentation Row (for long mixes)
+        self.shazam_range_frame = tk.Frame(parent, bg=self.COLOR_CARD)
+        self.shazam_range_frame.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            self.shazam_range_frame,
+            text="Time ranges:",
+            font=("Segoe UI", 8, "bold"),
+            bg=self.COLOR_CARD,
+            fg=self.COLOR_TEXT
+        ).pack(side="left", padx=(0, 6))
+
+        self.shazam_ranges_var = tk.StringVar()
+        self.shazam_ranges_var.trace_add("write", self._on_url_changed)
+        self.ent_shazam_ranges = tk.Entry(
+            self.shazam_range_frame,
+            textvariable=self.shazam_ranges_var,
+            width=36,
+            font=("Segoe UI", 8),
+            bg=self.COLOR_BG,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=self.COLOR_BORDER,
+            highlightcolor=self.COLOR_ACCENT
+        )
+        self.ent_shazam_ranges.pack(side="left", ipady=2, padx=(0, 8))
+
+        tk.Label(
+            self.shazam_range_frame,
+            text="e.g. 12:30-18:00, 1:15:00-1:22:00 (blank = full mix)",
+            font=("Segoe UI", 8),
+            bg=self.COLOR_CARD,
+            fg=self.COLOR_MUTED
+        ).pack(side="left")
 
         # Action Row
         action_row = tk.Frame(parent, bg=self.COLOR_CARD)
@@ -3827,16 +4113,18 @@ class TracklistConverterGUI:
             return
 
         shazam_on = bool(getattr(self, "chk_shazam_var", None) and self.chk_shazam_var.get())
+        has_ranges = bool(getattr(self, "shazam_ranges_var", None) and self.shazam_ranges_var.get().strip())
+        seg_suffix = ", segmented" if has_ranges else ""
         unquoted = urllib.parse.unquote(raw_url)
         if is_local_audio_file(raw_url):
             name = os.path.basename(raw_url)
-            tag = "Shazam Scan Ready" if shazam_on else "Local Audio (enable Shazam to scan)"
+            tag = f"Shazam Ready{seg_suffix}" if shazam_on else "Local Audio (enable Shazam to scan)"
             self.lbl_detected.config(text=f"Detected: {tag} '{name[:30]}'")
         elif is_soundcloud_url(raw_url):
-            tag = "SoundCloud Mix (Shazam Ready)" if shazam_on else "SoundCloud Mix (enable Shazam option)"
+            tag = f"SoundCloud Mix (Shazam Ready{seg_suffix})" if shazam_on else "SoundCloud Mix (enable Shazam option)"
             self.lbl_detected.config(text=f"Detected: {tag}")
         elif is_youtube_url(raw_url):
-            tag = "YouTube Mix (Shazam Ready)" if shazam_on else "YouTube Mix (enable Shazam option)"
+            tag = f"YouTube Mix (Shazam Ready{seg_suffix})" if shazam_on else "YouTube Mix (enable Shazam option)"
             self.lbl_detected.config(text=f"Detected: {tag}")
         elif "Category:" in unquoted:
             cat_name = unquoted.split("Category:")[-1].replace("_", " ")
@@ -3885,10 +4173,11 @@ class TracklistConverterGUI:
     def _update_batch_count(self):
         if not hasattr(self, 'txt_batch_urls') or not hasattr(self, 'lbl_batch_count'):
             return
-        lines = [l.strip() for l in self.txt_batch_urls.get("1.0", "end").splitlines() if l.strip() and not l.strip().startswith("#")]
-        shazam_count = sum(1 for l in lines if is_shazam_target(l))
-        cat_count = sum(1 for l in lines if not is_shazam_target(l) and ("Category:" in l or "category:" in l.lower()))
-        mix_count = len(lines) - cat_count - shazam_count
+        raw_lines = [l.strip() for l in self.txt_batch_urls.get("1.0", "end").splitlines() if l.strip() and not l.strip().startswith("#")]
+        targets = [l.split("|", 1)[0].strip() for l in raw_lines]
+        shazam_count = sum(1 for t in targets if is_shazam_target(t))
+        cat_count = sum(1 for t in targets if not is_shazam_target(t) and ("Category:" in t or "category:" in t.lower()))
+        mix_count = len(targets) - cat_count - shazam_count
         parts = []
         if cat_count:
             parts.append(f"{cat_count} categor{'y' if cat_count == 1 else 'ies'}")
@@ -3897,7 +4186,7 @@ class TracklistConverterGUI:
         if shazam_count:
             parts.append(f"{shazam_count} Shazam mix{'es' if shazam_count != 1 else ''}")
         summary = ", ".join(parts) if parts else "0 URLs"
-        self.lbl_batch_count.config(text=f"({len(lines)} queued: {summary})")
+        self.lbl_batch_count.config(text=f"({len(targets)} queued: {summary})")
 
     def _paste_batch_urls_from_clipboard(self):
         try:
@@ -3940,6 +4229,8 @@ class TracklistConverterGUI:
 
     def _clear_scraper_inputs(self):
         self.url_var.set("")
+        if hasattr(self, 'shazam_ranges_var'):
+            self.shazam_ranges_var.set("")
         if hasattr(self, 'txt_batch_urls'):
             self.txt_batch_urls.delete("1.0", "end")
             self._update_batch_count()
@@ -3973,40 +4264,59 @@ class TracklistConverterGUI:
     # --------------------------------------------------------------------------
     def _start_scraping(self):
         input_type = self.scraper_input_type.get()
-        urls = []
+        raw_entries = []
 
         if input_type == "SINGLE":
             raw_url = self.url_var.get().strip()
             if not raw_url:
-                messagebox.showwarning("Input Required", "Please enter or paste a MixesDB / SoundCloud / Audio path.")
+                messagebox.showwarning("Input Required", "Please enter or paste a MixesDB, SoundCloud, YouTube, or audio path.")
                 return
-            urls = [raw_url]
+            raw_entries = [raw_url]
         else:
             raw_text = self.txt_batch_urls.get("1.0", "end")
             for line in raw_text.splitlines():
                 line = line.strip()
                 if line and not line.startswith("#"):
-                    urls.append(line)
-            if not urls:
+                    raw_entries.append(line)
+            if not raw_entries:
                 messagebox.showwarning("Input Required", "Please enter at least one URL or audio path in the batch list.")
                 return
 
-        # Normalize URLs while preserving local audio files and SoundCloud/YouTube links
-        cleaned_urls = []
-        for u in urls:
-            u = u.strip().strip('"').strip("'")
-            if is_local_audio_file(u):
-                cleaned_urls.append(u)
-            elif u.startswith("http://") or u.startswith("https://"):
-                cleaned_urls.append(u)
-            elif is_soundcloud_url(u) or is_youtube_url(u):
-                cleaned_urls.append("https://" + u.lstrip("/"))
+        default_ranges_str = self.shazam_ranges_var.get().strip() if hasattr(self, "shazam_ranges_var") else ""
+        try:
+            default_ranges = parse_time_ranges(default_ranges_str)
+        except ValueError as err:
+            messagebox.showwarning("Invalid Time Range", f"{err}\n\nExamples: 12:30-18:00, 1:15:00-1:22:00")
+            return
+
+        # Normalize URLs and optional per-line '| time_ranges' overrides
+        cleaned_targets = []
+        for entry in raw_entries:
+            if "|" in entry:
+                u_part, r_part = entry.split("|", 1)
+                try:
+                    line_ranges = parse_time_ranges(r_part.strip())
+                except ValueError as err:
+                    messagebox.showwarning("Invalid Time Range", f"In line '{entry[:60]}':\n{err}")
+                    return
             else:
-                cleaned_urls.append("https://www.mixesdb.com/w/" + u.lstrip("/"))
+                u_part = entry
+                line_ranges = default_ranges
+
+            u = u_part.strip().strip('"').strip("'")
+            if is_local_audio_file(u):
+                norm_u = u
+            elif u.startswith("http://") or u.startswith("https://"):
+                norm_u = u
+            elif is_soundcloud_url(u) or is_youtube_url(u):
+                norm_u = "https://" + u.lstrip("/")
+            else:
+                norm_u = "https://www.mixesdb.com/w/" + u.lstrip("/")
+            cleaned_targets.append((norm_u, line_ranges))
 
         mode = self.mode_var.get()
         shazam_enabled = bool(getattr(self, "chk_shazam_var", None) and self.chk_shazam_var.get())
-        has_shazam_targets = any(is_shazam_target(u) for u in cleaned_urls)
+        has_shazam_targets = any(is_shazam_target(u) for u, _ in cleaned_targets)
 
         if (mode == "SHAZAM" or has_shazam_targets) and not SHAZAM_AVAILABLE:
             messagebox.showerror(
@@ -4024,9 +4334,9 @@ class TracklistConverterGUI:
             proceed_shazam = messagebox.askyesno(
                 "Enable Optional Shazam Mix Scan?",
                 "SoundCloud / YouTube / Audio mix target(s) detected, and\n"
-                "'Enable Shazam Mix Recognition' is currently unchecked.\n\n"
+                "'Shazam mix recognition' is currently unchecked.\n\n"
                 "Enable Shazam recognition for this run?\n"
-                "(Only populates the tracklist table & checks your library — nothing will auto-download.)"
+                "(Only populates the tracklist table and checks your library. Nothing will auto-download.)"
             )
             if not proceed_shazam:
                 return
@@ -4072,12 +4382,12 @@ class TracklistConverterGUI:
         self.abort_event.clear()
         self.btn_start.config(state="disabled")
         self.btn_stop.config(state="normal")
-        self.status_pill.config(text=f"Processing ({len(cleaned_urls)} targets)...", bg="#2563eb", fg="#ffffff")
+        self.status_pill.config(text=f"Processing ({len(cleaned_targets)} targets)...", bg="#2563eb", fg="#ffffff")
 
         self.worker_thread = threading.Thread(
             target=self._scrape_worker,
             args=(
-                cleaned_urls, mode, max_mixes, delay,
+                cleaned_targets, mode, max_mixes, delay,
                 unidecode_enabled, exclude_ids, dedup,
                 shazam_enabled, shazam_step, shazam_retry_offset, shazam_keep_audio
             ),
@@ -4091,12 +4401,12 @@ class TracklistConverterGUI:
         self.lbl_progress_status.config(text="Stopping...")
 
     def _scrape_worker(
-        self, urls, mode, max_mixes, delay,
+        self, targets, mode, max_mixes, delay,
         unidecode_enabled, exclude_ids, dedup,
         shazam_enabled=False, shazam_step=45, shazam_retry_offset=True, shazam_keep_audio=False
     ):
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-        total_targets = len(urls)
+        total_targets = len(targets)
         total_mixes_scraped = 0
         total_tracks_found = 0
 
@@ -4112,10 +4422,11 @@ class TracklistConverterGUI:
             self.msg_queue.put(("track", track_dict))
 
         try:
-            for t_idx, url in enumerate(urls):
+            for t_idx, target_item in enumerate(targets):
                 if self.abort_event.is_set():
                     break
 
+                url, item_ranges = target_item if isinstance(target_item, tuple) else (target_item, [])
                 target_num = t_idx + 1
                 target_mode = mode
                 if target_mode == "AUTO":
@@ -4150,6 +4461,7 @@ class TracklistConverterGUI:
                             exclude_ids=exclude_ids,
                             custom_ffmpeg=self.pipeline_cfg.get("ffmpeg_exe"),
                             shazam_downloads_dir=self.pipeline_cfg.get("shazam_downloads_dir"),
+                            time_ranges=item_ranges,
                             abort_event=self.abort_event,
                             on_track=_shazam_track_cb,
                             on_progress=_shazam_progress_cb,
@@ -4236,6 +4548,7 @@ class TracklistConverterGUI:
                                         exclude_ids=exclude_ids,
                                         custom_ffmpeg=self.pipeline_cfg.get("ffmpeg_exe"),
                                         shazam_downloads_dir=self.pipeline_cfg.get("shazam_downloads_dir"),
+                                        time_ranges=item_ranges,
                                         abort_event=self.abort_event,
                                         on_track=_shazam_track_cb,
                                         on_progress=_shazam_progress_cb,
